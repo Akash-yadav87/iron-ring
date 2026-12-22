@@ -10,8 +10,9 @@ import {
   Zap,
   Volume2,
   VolumeX,
-  Timer,
   Trophy,
+  Play,
+  ShieldCheck,
 } from 'lucide-react';
 import {
   analyzePose,
@@ -28,6 +29,8 @@ import {
   type FightSession,
 } from '../utils/sessionStorage';
 import AnalyticsDashboard from './AnalyticsDashboard';
+import FighterStagePreview from './FighterStagePreview';
+import CoachAvatar from './CoachAvatar';
 
 const EMPTY_COUNTS: Record<PunchType, number> = {
   JAB: 0,
@@ -44,6 +47,17 @@ function getRank(xp: number) {
   return { title: 'ROOKIE', next: 250 };
 }
 
+function calcAngle(
+  a: { x: number; y: number },
+  b: { x: number; y: number },
+  c: { x: number; y: number }
+) {
+  const radians = Math.atan2(c.y - b.y, c.x - b.x) - Math.atan2(a.y - b.y, a.x - b.x);
+  let angle = Math.abs((radians * 180) / Math.PI);
+  if (angle > 180) angle = 360 - angle;
+  return Math.round(angle);
+}
+
 export default function LiveTracker() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -52,6 +66,7 @@ export default function LiveTracker() {
   const streamRef = useRef<MediaStream | null>(null);
   const trackerStateRef = useRef(createInitialTrackerState());
   const flashTimeoutRef = useRef<number | null>(null);
+  const demoIntervalRef = useRef<number | null>(null);
 
   // Refs for fresh values inside animation & timer loops
   const totalStrikesRef = useRef(0);
@@ -63,9 +78,16 @@ export default function LiveTracker() {
 
   const [isLoading, setIsLoading] = useState(true);
   const [isCameraOn, setIsCameraOn] = useState(false);
+  const [isDemoMode, setIsDemoMode] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fps, setFps] = useState(0);
   const [landmarksCount, setLandmarksCount] = useState(0);
+
+  // Pro Controls State
+  const [stance, setStance] = useState<'orthodox' | 'southpaw'>('orthodox');
+  const [drill, setDrill] = useState<'free' | 'jab-cross' | 'speed'>('free');
+  const [peakAngle, setPeakAngle] = useState<number | null>(null);
+  const [guardStatus, setGuardStatus] = useState<string>('Waiting');
 
   // Phase 2 & 3 State
   const [counts, setCounts] = useState<Record<PunchType, number>>(EMPTY_COUNTS);
@@ -78,7 +100,7 @@ export default function LiveTracker() {
   const [soundOn, setSoundOn] = useState(true);
 
   // Round Timer State
-  const [roundDuration, setRoundDuration] = useState(60); // seconds
+  const [roundDuration, setRoundDuration] = useState(60);
   const [timeLeft, setTimeLeft] = useState(60);
   const [isRoundActive, setIsRoundActive] = useState(false);
 
@@ -191,12 +213,60 @@ export default function LiveTracker() {
     initModel();
 
     return () => {
+      stopDemo();
       stopCamera();
       poseLandmarkerRef.current?.close();
     };
   }, []);
 
+  const stopDemo = () => {
+    if (demoIntervalRef.current) {
+      window.clearInterval(demoIntervalRef.current);
+      demoIntervalRef.current = null;
+    }
+    setIsDemoMode(false);
+  };
+
+  const toggleDemo = () => {
+    if (isDemoMode) {
+      stopDemo();
+      return;
+    }
+    if (isCameraOn) stopCamera();
+    resetSession();
+    setIsDemoMode(true);
+    setGuardStatus('Locked (Demo)');
+
+    const demoSequence: PunchType[] = ['JAB', 'CROSS', 'JAB', 'HOOK', 'DUCK', 'UPPERCUT'];
+    let idx = 0;
+
+    demoIntervalRef.current = window.setInterval(() => {
+      const type = demoSequence[idx % demoSequence.length];
+      idx++;
+      const fakeSpeed = Math.floor(72 + Math.random() * 24);
+      const fakeAngle = type === 'DUCK' ? 92 : Math.floor(145 + Math.random() * 30);
+
+      setPeakAngle(fakeAngle);
+      setLastPunch({
+        type,
+        speed: fakeSpeed,
+        feedback: fakeSpeed > 85 ? 'Snappy!' : 'Good form',
+        timestamp: performance.now(),
+      } as PunchEvent);
+
+      setCounts((prev) => ({ ...prev, [type]: prev[type] + 1 }));
+      setTotalStrikes((prev) => prev + 1);
+      setXp((prev) => prev + (type === 'UPPERCUT' || type === 'HOOK' ? 15 : 10));
+      setCombo((prev) => {
+        const next = prev + 1;
+        setBestCombo((best) => Math.max(best, next));
+        return next;
+      });
+    }, 1400);
+  };
+
   const resetSession = () => {
+    stopDemo();
     setCounts(EMPTY_COUNTS);
     setTotalStrikes(0);
     setCombo(0);
@@ -204,6 +274,8 @@ export default function LiveTracker() {
     setXp(0);
     setLastPunch(null);
     setFormWarning(null);
+    setPeakAngle(null);
+    setGuardStatus(isCameraOn ? 'Ready' : 'Waiting');
     setIsRoundActive(false);
     setTimeLeft(roundDuration);
     trackerStateRef.current = createInitialTrackerState();
@@ -215,8 +287,11 @@ export default function LiveTracker() {
   };
 
   const toggleRound = () => {
+    if (isDemoMode) {
+      stopDemo();
+    }
     if (!isCameraOn) {
-      setError('Please start the camera first to begin the round!');
+      setError('Please enable the camera first to begin a live round!');
       return;
     }
     setError(null);
@@ -232,6 +307,7 @@ export default function LiveTracker() {
   };
 
   const startCamera = async () => {
+    stopDemo();
     setError(null);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -245,6 +321,7 @@ export default function LiveTracker() {
         videoRef.current.onloadedmetadata = () => {
           videoRef.current?.play();
           setIsCameraOn(true);
+          setGuardStatus('Ready');
           soundEngine.playBell();
           predictLoop();
         };
@@ -266,6 +343,7 @@ export default function LiveTracker() {
     setFps(0);
     setLandmarksCount(0);
     setFormWarning(null);
+    setGuardStatus('Waiting');
   };
 
   const predictLoop = () => {
@@ -306,6 +384,11 @@ export default function LiveTracker() {
           const landmark = results.landmarks[0];
           setLandmarksCount(landmark.length);
 
+          // Live elbow angle estimate
+          const lAngle = calcAngle(landmark[11], landmark[13], landmark[15]);
+          const rAngle = calcAngle(landmark[12], landmark[14], landmark[16]);
+          setPeakAngle(Math.max(lAngle, rAngle));
+
           // Draw Skeleton
           const drawingUtils = new DrawingUtils(ctx);
           drawingUtils.drawConnectors(landmark, PoseLandmarker.POSE_CONNECTIONS, {
@@ -319,7 +402,6 @@ export default function LiveTracker() {
             radius: 5,
           });
 
-          // ONLY analyze & record punches when the Round Timer is actively running
           if (isRoundActiveRef.current) {
             const { event, formWarning: warning } = analyzePose(
               landmark,
@@ -327,6 +409,7 @@ export default function LiveTracker() {
               now
             );
             setFormWarning(warning);
+            setGuardStatus(warning ? 'Check Guard' : 'Solid');
 
             if (event) {
               soundEngine.playPunch(event.type);
@@ -350,10 +433,12 @@ export default function LiveTracker() {
             }
           } else {
             setFormWarning(null);
+            setGuardStatus('Ready');
           }
         } else {
           setLandmarksCount(0);
           setFormWarning(null);
+          setGuardStatus('No Fighter');
         }
         lastVideoTime = now;
       }
@@ -369,79 +454,145 @@ export default function LiveTracker() {
   const mins = String(Math.floor(timeLeft / 60)).padStart(2, '0');
   const secs = String(timeLeft % 60).padStart(2, '0');
 
+  const leftStrikes = counts.JAB + counts.HOOK;
+  const rightStrikes = counts.CROSS + counts.UPPERCUT;
+
   return (
     <>
-      <section className="max-w-7xl mx-auto px-6 py-8">
-        {/* Header Bar */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
-          <div>
-            <span className="text-[11px] font-bold tracking-[0.25em] uppercase text-ringRed">
-              Phase 03 • Gamification &amp; Audio Engine
-            </span>
-            <h2 className="font-display text-4xl font-bold uppercase tracking-wide text-ringBone">
-              Live Fight <span className="text-ringRed">Arena</span>
-            </h2>
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-4">
+        {/* Top Profile & XP Bar */}
+        <div className="bg-[#0e131b] border border-white/10 rounded-xl px-5 py-3 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-full border-2 border-ringVolt flex items-center justify-center font-display font-bold text-sm text-ringVolt">
+              {rank.title.slice(0, 2)}
+            </div>
+            <div>
+              <span className="text-[10px] uppercase tracking-[0.2em] text-ringBone/40 block">
+                Active Fighter • Cloud Synced
+              </span>
+              <span className="font-display text-lg font-bold tracking-wide text-ringBone">
+                {rank.title} • {xp} XP
+              </span>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
-            {/* Audio Toggle */}
-            <button
-              onClick={() => setSoundOn((s) => !s)}
-              className="flex items-center gap-2 border border-white/15 px-4 py-3 text-xs font-bold uppercase tracking-widest text-ringBone/70 hover:text-ringBone hover:border-white/40 transition-colors"
-              title="Toggle Sound FX"
-            >
-              {soundOn ? <Volume2 className="w-4 h-4 text-ringVolt" /> : <VolumeX className="w-4 h-4" />}
-              {soundOn ? 'SFX ON' : 'MUTED'}
-            </button>
+          <div className="flex-1 max-w-md flex items-center gap-3">
+            <div className="flex-1 h-2 bg-white/10 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-ringVolt transition-all duration-300"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+            <span className="text-xs font-bold text-ringBone/60 whitespace-nowrap">
+              {xp} / {rank.next} XP
+            </span>
+          </div>
 
+          <div className="flex items-center gap-2">
             <button
-              onClick={resetSession}
-              className="flex items-center gap-2 border border-white/15 px-4 py-3 text-xs font-bold uppercase tracking-widest text-ringBone/70 hover:text-ringBone hover:border-white/40 transition-colors"
+              onClick={toggleDemo}
+              className={`flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border transition-colors ${
+                isDemoMode
+                  ? 'bg-ringRed/20 border-ringRed text-ringRed'
+                  : 'bg-white/5 border-white/15 text-ringBone hover:border-ringVolt'
+              }`}
             >
-              <RotateCcw className="w-4 h-4" />
-              Reset
+              <Play className="w-3.5 h-3.5" />
+              {isDemoMode ? 'Stop Demo' : 'Try Demo'}
             </button>
 
             {!isCameraOn ? (
               <button
                 onClick={startCamera}
                 disabled={isLoading}
-                className="flex items-center gap-2 bg-ringVolt text-ringBlack px-6 py-3 font-display font-bold uppercase tracking-wider hover:bg-ringBone transition-colors disabled:opacity-50"
+                className="flex items-center gap-2 bg-ringVolt text-ringBlack px-5 py-2 rounded-lg font-display font-bold uppercase tracking-wider hover:bg-ringBone transition-colors disabled:opacity-50"
               >
                 {isLoading ? (
                   <>
-                    <Loader2 className="w-5 h-5 animate-spin" />
-                    Loading AI Model...
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Loading AI...
                   </>
                 ) : (
                   <>
-                    <Camera className="w-5 h-5" />
-                    Start Camera
+                    <Camera className="w-4 h-4" />
+                    Enable Camera
                   </>
                 )}
               </button>
             ) : (
               <button
                 onClick={stopCamera}
-                className="flex items-center gap-2 bg-ringRed text-ringBone px-6 py-3 font-display font-bold uppercase tracking-wider hover:bg-ringBone hover:text-ringBlack transition-colors"
+                className="flex items-center gap-2 bg-ringRed text-ringBone px-5 py-2 rounded-lg font-display font-bold uppercase tracking-wider hover:bg-ringBone hover:text-ringBlack transition-colors"
               >
-                <CameraOff className="w-5 h-5" />
+                <CameraOff className="w-4 h-4" />
                 Stop Camera
               </button>
             )}
           </div>
         </div>
 
+        {/* Stance / Drill / Time Controls Bar */}
+        <div className="bg-[#0e131b] border border-white/10 rounded-xl px-5 py-3.5 grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <label className="block text-[10px] font-bold uppercase tracking-[0.2em] text-ringBone/40 mb-1.5">
+              Stance
+            </label>
+            <select
+              value={stance}
+              onChange={(e) => setStance(e.target.value as 'orthodox' | 'southpaw')}
+              className="w-full bg-[#151c27] border border-ringVolt/40 rounded-lg px-3 py-2 text-sm text-ringBone focus:outline-none focus:border-ringVolt"
+            >
+              <option value="orthodox">Orthodox • left lead</option>
+              <option value="southpaw">Southpaw • right lead</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[10px] font-bold uppercase tracking-[0.2em] text-ringBone/40 mb-1.5">
+              Drill
+            </label>
+            <select
+              value={drill}
+              onChange={(e) => setDrill(e.target.value as 'free' | 'jab-cross' | 'speed')}
+              className="w-full bg-[#151c27] border border-white/15 rounded-lg px-3 py-2 text-sm text-ringBone focus:outline-none focus:border-ringVolt"
+            >
+              <option value="free">Free practice</option>
+              <option value="jab-cross">1-2 Jab-Cross focus</option>
+              <option value="speed">Speed &amp; defense drill</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[10px] font-bold uppercase tracking-[0.2em] text-ringBone/40 mb-1.5">
+              Time
+            </label>
+            <select
+              value={roundDuration}
+              onChange={(e) => {
+                const sec = Number(e.target.value);
+                setRoundDuration(sec);
+                setTimeLeft(sec);
+                setIsRoundActive(false);
+              }}
+              className="w-full bg-[#151c27] border border-white/15 rounded-lg px-3 py-2 text-sm text-ringBone focus:outline-none focus:border-ringVolt"
+            >
+              <option value={60}>1 Minute Round</option>
+              <option value={120}>2 Minutes Round</option>
+              <option value={180}>3 Minutes Round</option>
+            </select>
+          </div>
+        </div>
+
         {error && (
-          <div className="mb-6 p-4 border border-ringRed/50 bg-ringRed/10 text-ringBone text-sm">
+          <div className="p-4 rounded-xl border border-ringRed/50 bg-ringRed/10 text-ringBone text-sm">
             {error}
           </div>
         )}
 
-        {/* Main Arena Grid */}
-        <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
+        {/* Main Arena Grid: Camera / Preview Stage + Form Lab Coach Card */}
+        <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
           {/* Video + Overlay Stage */}
-          <div className="lg:col-span-3 relative bg-ringSurface border border-white/10 overflow-hidden aspect-video flex items-center justify-center">
+          <div className="lg:col-span-3 relative bg-[#0b0f16] border border-white/10 rounded-xl overflow-hidden aspect-video flex items-center justify-center">
             <video
               ref={videoRef}
               playsInline
@@ -453,39 +604,40 @@ export default function LiveTracker() {
               className="absolute inset-0 w-full h-full object-cover -scale-x-100 pointer-events-none"
             />
 
-            {/* Standby Overlay */}
+            {/* Static PREVIEW / Animated DEMO Stage when Camera is OFF */}
             {!isCameraOn && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center bg-ringBlack/85 backdrop-blur-sm">
-                <div className="w-16 h-16 border border-white/20 rounded-full flex items-center justify-center mb-4">
-                  <Camera className="w-7 h-7 text-ringBone/50" />
-                </div>
-                <p className="font-display text-2xl uppercase tracking-widest text-ringBone/80">
-                  Arena Standby
-                </p>
-                <p className="text-xs text-ringBone/40 mt-2">
-                  Step back 4–6 feet so your shoulders, arms, and hands are visible
-                </p>
+              <div className="absolute inset-0">
+                <FighterStagePreview
+                  isDemoActive={isDemoMode}
+                  activePunch={lastPunch?.type ?? null}
+                />
               </div>
             )}
 
-            {/* Top Left Live Status */}
-            {isCameraOn && (
-              <div className="absolute top-4 left-4 flex items-center gap-3 px-3 py-1.5 bg-ringBlack/80 border border-white/15 backdrop-blur-md">
-                <Radio
-                  className={`w-4 h-4 ${
-                    isRoundActive ? 'text-ringRed animate-pulse' : 'text-ringBone/40'
-                  }`}
-                />
-                <span className="text-xs font-bold tracking-widest uppercase">
-                  {isRoundActive ? `REC • ${fps} FPS` : `STANDBY • ${fps} FPS`}
-                </span>
-              </div>
-            )}
+            {/* Top Left Status Pill */}
+            <div className="absolute top-4 left-4 flex items-center gap-2 px-3 py-1 rounded-md bg-black/75 border border-white/15 backdrop-blur-md">
+              <Radio
+                className={`w-3.5 h-3.5 ${
+                  isRoundActive || isDemoMode
+                    ? 'text-ringRed animate-pulse'
+                    : 'text-ringBone/40'
+                }`}
+              />
+              <span className="text-[11px] font-bold tracking-widest uppercase">
+                {isDemoMode
+                  ? 'DEMO'
+                  : isRoundActive
+                  ? `LIVE • ${fps} FPS`
+                  : isCameraOn
+                  ? `PREVIEW • ${fps} FPS`
+                  : 'PREVIEW'}
+              </span>
+            </div>
 
             {/* Top Right Combo Badge */}
-            {isCameraOn && (
-              <div className="absolute top-4 right-4 px-4 py-1.5 bg-ringBlack/80 border border-ringVolt/50 backdrop-blur-md text-right">
-                <span className="block text-[9px] tracking-[0.25em] uppercase text-ringBone/50">
+            {(isCameraOn || isDemoMode) && (
+              <div className="absolute top-4 right-4 px-4 py-1.5 rounded-lg bg-black/75 border border-ringVolt/50 backdrop-blur-md text-right">
+                <span className="block text-[9px] tracking-[0.2em] uppercase text-ringBone/50">
                   Combo
                 </span>
                 <span className="font-display text-2xl font-bold text-ringVolt leading-none">
@@ -494,20 +646,13 @@ export default function LiveTracker() {
               </div>
             )}
 
-            {/* Idle Banner when camera is ON but round not started */}
-            {isCameraOn && !isRoundActive && !lastPunch && (
-              <div className="pointer-events-none absolute inset-x-4 bottom-4 flex items-center justify-center py-2 bg-ringBlack/80 border border-white/15 text-ringBone/80 text-xs font-bold tracking-[0.2em] uppercase">
-                Press Start on Round Timer to Begin Tracking
-              </div>
-            )}
-
             {/* Center Punch Flash Alert */}
             {lastPunch && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-14 flex flex-col items-center animate-bounce">
-                <div className="px-8 py-2 bg-ringRed text-ringBone font-display text-5xl font-bold uppercase tracking-wider shadow-2xl">
+              <div className="pointer-events-none absolute inset-x-0 bottom-14 flex flex-col items-center">
+                <div className="px-7 py-1.5 rounded-lg bg-ringRed text-ringBone font-display text-4xl font-bold uppercase tracking-wider shadow-2xl">
                   {lastPunch.type}
                 </div>
-                <div className="mt-1 px-4 py-1 bg-ringBlack/85 text-ringVolt text-xs font-bold uppercase tracking-widest flex items-center gap-1.5">
+                <div className="mt-1 px-4 py-1 rounded-full bg-black/85 text-ringVolt text-xs font-bold uppercase tracking-widest flex items-center gap-1.5">
                   <Zap className="w-3.5 h-3.5" />
                   Speed {lastPunch.speed}% • {lastPunch.feedback}
                 </div>
@@ -516,118 +661,180 @@ export default function LiveTracker() {
 
             {/* Form Warning Bar */}
             {isCameraOn && isRoundActive && formWarning && !lastPunch && (
-              <div className="pointer-events-none absolute inset-x-4 bottom-4 flex items-center justify-center gap-2 py-2.5 bg-ringBlack/85 border border-ringRed/70 text-ringBone text-xs font-bold tracking-[0.2em] uppercase">
+              <div className="pointer-events-none absolute inset-x-4 bottom-4 flex items-center justify-center gap-2 py-2 rounded-lg bg-black/85 border border-ringRed/70 text-ringBone text-xs font-bold tracking-[0.15em] uppercase">
                 <AlertTriangle className="w-4 h-4 text-ringRed" />
                 {formWarning}
               </div>
             )}
+
+            {/* Bottom Volt Ready Bar */}
+            {!isRoundActive && !isDemoMode && (
+              <div className="absolute inset-x-0 bottom-0 bg-ringVolt text-ringBlack text-center py-1.5 text-xs font-bold tracking-wider uppercase">
+                {isCameraOn
+                  ? 'Ready • click Start Practice below to count punches'
+                  : 'Ready • start practice or try demo to count'}
+              </div>
+            )}
           </div>
 
-          {/* Side Telemetry HUD */}
-          <div className="flex flex-col gap-3">
-            {/* Round Timer Card */}
-            <div className="bg-ringSurface border border-white/10 p-4">
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-[10px] uppercase tracking-[0.25em] text-ringBone/50 flex items-center gap-1.5">
-                  <Timer className="w-3.5 h-3.5 text-ringRed" />
-                  Round Timer
+          {/* Right Form Lab Coach Card */}
+          <div className="bg-[#0e131b] border border-white/10 rounded-xl p-4 flex flex-col justify-between gap-4">
+            <div>
+              <div className="flex items-center justify-between mb-3">
+                <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-ringBone/50">
+                  Coach / Form Lab
                 </span>
-                <div className="flex gap-1">
-                  {[60, 120, 180].map((sec) => (
-                    <button
-                      key={sec}
-                      onClick={() => {
-                        setRoundDuration(sec);
-                        setTimeLeft(sec);
-                        setIsRoundActive(false);
-                      }}
-                      className={`px-2 py-0.5 text-[10px] font-bold border ${
-                        roundDuration === sec
-                          ? 'border-ringVolt text-ringVolt'
-                          : 'border-white/10 text-ringBone/40 hover:text-ringBone'
-                      }`}
-                    >
-                      {sec / 60}M
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="font-display text-4xl font-bold tracking-wider text-ringBone">
-                  {mins}:{secs}
+                <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-ringVolt/15 text-ringVolt">
+                  {stance}
                 </span>
-                <button
-                  onClick={toggleRound}
-                  disabled={!isCameraOn}
-                  className={`px-3 py-1.5 text-[11px] font-bold uppercase tracking-widest transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
-                    isRoundActive
-                      ? 'bg-ringRed text-ringBone'
-                      : 'bg-ringVolt text-ringBlack hover:bg-ringBone'
-                  }`}
-                >
-                  {isRoundActive ? 'Pause' : 'Start'}
-                </button>
-              </div>
-            </div>
-
-            {/* Total Actions + XP Bar */}
-            <div className="bg-ringSurface border border-white/10 p-4">
-              <div className="flex items-end justify-between">
-                <div>
-                  <span className="text-[10px] uppercase tracking-[0.25em] text-ringBone/50">
-                    Total Actions
-                  </span>
-                  <p className="font-display text-5xl font-bold text-ringVolt leading-none mt-1">
-                    {totalStrikes}
-                  </p>
-                </div>
-                <div className="text-right">
-                  <span className="text-[9px] uppercase tracking-widest text-ringBone/40 flex items-center justify-end gap-1">
-                    <Trophy className="w-3 h-3 text-ringVolt" />
-                    Best
-                  </span>
-                  <span className="font-display text-xl font-bold text-ringBone">{bestCombo}x</span>
-                </div>
               </div>
 
-              {/* XP Progress */}
-              <div className="mt-3 pt-3 border-t border-white/10">
-                <div className="flex justify-between text-[10px] font-bold uppercase tracking-widest mb-1.5">
-                  <span className="text-ringRed">{rank.title}</span>
-                  <span className="text-ringBone/50">{xp} XP</span>
+              {/* Auto-Animating 3D-Style Coach Avatar */}
+              <div className="mb-3">
+                <CoachAvatar stance={stance} activePunch={lastPunch?.type ?? null} />
+              </div>
+
+              <div className="bg-[#151c27] border border-white/10 rounded-lg p-3.5 mb-3">
+                <div className="flex items-center gap-2 text-ringVolt text-xs font-bold mb-1.5">
+                  <ShieldCheck className="w-4 h-4" />
+                  Active Focus
                 </div>
-                <div className="w-full h-1.5 bg-white/10 overflow-hidden">
+                <p className="text-xs text-ringBone/70 leading-relaxed">
+                  {stance === 'orthodox'
+                    ? 'Set your left foot forward, tuck your chin, and bring both fists back to your cheeks after every strike.'
+                    : 'Set your right foot forward, keep elbows close to your ribs, and snap your rear cross straight from the guard.'}
+                </p>
+              </div>
+
+              {/* Strike Breakdown Compact */}
+              <div className="space-y-1.5">
+                <span className="block text-[10px] uppercase tracking-[0.2em] text-ringRed font-bold mb-1">
+                  Strike Breakdown
+                </span>
+                {(['JAB', 'CROSS', 'HOOK', 'UPPERCUT', 'DUCK'] as PunchType[]).map((type) => (
                   <div
-                    className="h-full bg-ringVolt transition-all duration-300"
-                    style={{ width: `${progressPct}%` }}
-                  />
-                </div>
+                    key={type}
+                    className="flex items-center justify-between text-xs border-b border-white/5 pb-1 last:border-0"
+                  >
+                    <span className="font-bold tracking-widest text-ringBone/60">{type}</span>
+                    <span className="font-display text-base font-bold text-ringBone">
+                      {counts[type]}
+                    </span>
+                  </div>
+                ))}
               </div>
-              <span className="block text-[10px] text-ringBone/40 mt-2">
-                {landmarksCount > 0 ? `${landmarksCount}/33 joints locked` : 'Waiting for fighter'}
-              </span>
             </div>
 
-            {/* Strike Breakdown */}
-            <div className="bg-ringSurface border border-white/10 p-4 flex flex-col gap-2">
-              <span className="text-[10px] uppercase tracking-[0.25em] text-ringRed font-bold mb-1">
-                Strike Breakdown
-              </span>
-              {(['JAB', 'CROSS', 'HOOK', 'UPPERCUT', 'DUCK'] as PunchType[]).map((type) => (
-                <div
-                  key={type}
-                  className="flex items-center justify-between border-b border-white/5 pb-1 last:border-0 last:pb-0"
-                >
-                  <span className="text-xs font-bold tracking-widest text-ringBone/70">
-                    {type}
-                  </span>
-                  <span className="font-display text-lg font-bold text-ringBone">
-                    {counts[type]}
-                  </span>
-                </div>
-              ))}
+            <div className="flex items-center gap-2 pt-2 border-t border-white/10">
+              <button
+                onClick={() => setSoundOn((s) => !s)}
+                className="flex-1 flex items-center justify-center gap-1.5 bg-white/5 hover:bg-white/10 border border-white/15 rounded-lg py-2 text-[11px] font-bold uppercase tracking-wider text-ringBone/80"
+              >
+                {soundOn ? (
+                  <Volume2 className="w-3.5 h-3.5 text-ringVolt" />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5" />
+                )}
+                {soundOn ? 'Voice On' : 'Muted'}
+              </button>
+              <button
+                onClick={resetSession}
+                className="flex-1 flex items-center justify-center gap-1.5 bg-white/5 hover:bg-white/10 border border-white/15 rounded-lg py-2 text-[11px] font-bold uppercase tracking-wider text-ringBone/80"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reset
+              </button>
             </div>
           </div>
+        </div>
+
+        {/* Live Form Check Strip */}
+        <div className="bg-[#0e131b] border border-white/10 border-l-4 border-l-ringVolt rounded-xl px-5 py-3.5 grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div>
+            <span className="block text-[10px] uppercase tracking-[0.2em] text-ringBone/40">
+              Live Form Check
+            </span>
+            <p className="text-sm font-semibold text-ringBone mt-0.5">
+              {formWarning
+                ? formWarning
+                : isCameraOn
+                ? 'Raise both fists & face camera'
+                : 'Enable camera or try demo'}
+            </p>
+          </div>
+          <div>
+            <span className="block text-[10px] uppercase tracking-[0.2em] text-ringBone/40">
+              Guard
+            </span>
+            <p className="text-sm font-bold text-ringVolt mt-0.5">{guardStatus}</p>
+          </div>
+          <div>
+            <span className="block text-[10px] uppercase tracking-[0.2em] text-ringBone/40">
+              Peak Elbow Angle
+            </span>
+            <p className="text-sm font-bold text-ringBone mt-0.5">
+              {peakAngle !== null ? `${peakAngle}°` : '—'}
+            </p>
+          </div>
+          <div>
+            <span className="block text-[10px] uppercase tracking-[0.2em] text-ringBone/40">
+              Tracking Status
+            </span>
+            <p className="text-sm font-bold text-ringBone mt-0.5">
+              {landmarksCount > 0 ? `${landmarksCount}/33 joints locked` : '—'}
+            </p>
+          </div>
+        </div>
+
+        {/* Primary Stats & Start Practice Strip */}
+        <div className="bg-[#0e131b] border border-white/10 rounded-xl px-5 py-4 flex flex-col md:flex-row md:items-center justify-between gap-6">
+          <div className="grid grid-cols-3 sm:grid-cols-5 gap-6 flex-1">
+            <div>
+              <span className="block text-[10px] uppercase tracking-[0.2em] text-ringBone/40">
+                Total Punches
+              </span>
+              <span className="font-display text-4xl font-bold text-ringVolt">{totalStrikes}</span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase tracking-[0.2em] text-ringBone/40">
+                Left
+              </span>
+              <span className="font-display text-4xl font-bold text-sky-400">{leftStrikes}</span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase tracking-[0.2em] text-ringBone/40">
+                Right
+              </span>
+              <span className="font-display text-4xl font-bold text-ringRed">{rightStrikes}</span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase tracking-[0.2em] text-ringBone/40">
+                Round Time
+              </span>
+              <span className="font-display text-4xl font-bold text-ringBone">
+                {mins}:{secs}
+              </span>
+            </div>
+            <div className="hidden sm:block">
+              <span className="text-[10px] uppercase tracking-[0.2em] text-ringBone/40 flex items-center gap-1">
+                <Trophy className="w-3 h-3 text-ringVolt" />
+                Best Combo
+              </span>
+              <span className="font-display text-4xl font-bold text-ringBone">{bestCombo}x</span>
+            </div>
+          </div>
+
+          <button
+            onClick={toggleRound}
+            disabled={!isCameraOn}
+            className={`px-7 py-3 rounded-lg font-display text-base font-bold uppercase tracking-wider transition-colors disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap ${
+              isRoundActive
+                ? 'bg-ringRed text-ringBone hover:bg-ringBone hover:text-ringBlack'
+                : 'bg-ringVolt text-ringBlack hover:bg-ringBone'
+            }`}
+          >
+            {isRoundActive ? 'Pause Round' : 'Start Practice'}
+          </button>
         </div>
       </section>
 
